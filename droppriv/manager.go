@@ -291,15 +291,36 @@ func parseUint32(val string) (uint32, error) {
 }
 
 func isTruthy(val string) bool {
-	v := strings.TrimSpace(strings.ToLower(val))
-	switch v {
+	truth, _ := parseTruth(val)
+	return truth
+}
+
+// parseTruth reads a boolean setting. ok is false when val is not one.
+func parseTruth(val string) (truth, ok bool) {
+	switch strings.TrimSpace(strings.ToLower(val)) {
 	case "1", "true", "t", "yes", "y", "on":
-		return true
-	case "0", "false", "f", "no", "n", "off", "":
-		return false
+		return true, true
+	case "0", "false", "f", "no", "n", "off":
+		return false, true
 	default:
-		return false
+		return false, false
 	}
+}
+
+// KeepsRoot reports whether DROP_PRIVILEGES tells a daemon started as root to
+// stay root. Only a recognized false value does; unset or empty does not. A
+// value that is not a boolean is an error: taking it for false would keep root
+// for an operator who may have been asking for the drop.
+func KeepsRoot(cfg *config.Config) (bool, error) {
+	raw, ok := cfg.Get(configKeyDropPriv)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return false, nil
+	}
+	truth, ok := parseTruth(raw)
+	if !ok {
+		return false, fmt.Errorf("%s = %q is not a boolean; set it to True or False", configKeyDropPriv, raw)
+	}
+	return !truth, nil
 }
 
 // ErrUnsupported is returned when privilege dropping is not supported on the current platform.

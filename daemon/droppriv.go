@@ -26,7 +26,8 @@ type dropResult struct {
 //
 // Because running as root would otherwise create root-owned files the daemon
 // cannot later access as condor, the drop is the default when root: it happens
-// unless DROP_PRIVILEGES is explicitly set to a false value. The target identity
+// unless DROP_PRIVILEGES is explicitly set to a false value, and a value that is
+// not a boolean is fatal. The target identity
 // follows CONDOR_USER / CONDOR_IDS (via droppriv.ConfigFromHTCondor). The drop
 // uses seteuid/setegid (HTCondor's reversible set_priv model).
 //
@@ -44,10 +45,14 @@ func maybeDropPrivileges(cfg *config.Config) (dropResult, error) {
 
 	// Running as root. Drop by default; honor an explicit DROP_PRIVILEGES=false
 	// as an operator opt-out (e.g. a daemon that must retain root).
-	conf := droppriv.ConfigFromHTCondor(cfg)
-	if raw, ok := cfg.Get("DROP_PRIVILEGES"); ok && !conf.Enabled {
-		return dropResult{note: fmt.Sprintf("running as root with DROP_PRIVILEGES=%q; not dropping privileges", raw)}, nil
+	keep, err := droppriv.KeepsRoot(cfg)
+	if err != nil {
+		return dropResult{}, fmt.Errorf("refusing to run as root: %w", err)
 	}
+	if keep {
+		return dropResult{note: "running as root with DROP_PRIVILEGES set to false; not dropping privileges"}, nil
+	}
+	conf := droppriv.ConfigFromHTCondor(cfg)
 	conf.Enabled = true
 
 	mgr, err := droppriv.NewManager(conf)
