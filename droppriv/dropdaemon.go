@@ -1,23 +1,22 @@
-package daemon
+package droppriv
 
 import (
 	"fmt"
 	"os"
 
 	"github.com/htcondor/golang-htcondor/config"
-	"github.com/htcondor/golang-htcondor/droppriv"
 )
 
-// dropResult reports the outcome of an attempted privilege drop so New can log
-// it once the daemon logger exists (the drop itself must run before the logger
-// is built, so the dropped-to user owns the log file).
-type dropResult struct {
-	dropped  bool
-	uid, gid uint32
-	note     string // advisory to log (e.g. running as root with the drop disabled)
+// DaemonDrop reports the outcome of DropDaemonPrivileges, so the caller can
+// log it once it has a logger (the drop itself must run before the log file is
+// opened, so the dropped-to user owns that file).
+type DaemonDrop struct {
+	Dropped  bool
+	UID, GID uint32
+	Note     string // advisory to log (e.g. running as root with the drop disabled)
 }
 
-// maybeDropPrivileges drops the process's effective uid/gid to the condor user
+// DropDaemonPrivileges drops the process's effective uid/gid to the condor user
 // when the process is running as root. condor_master runs as root and starts its
 // managed daemons as root, expecting each daemon to drop to the condor user
 // itself (HTCondor's set_priv model) — so under the master this is where the drop
@@ -27,7 +26,7 @@ type dropResult struct {
 // Because running as root would otherwise create root-owned files the daemon
 // cannot later access as condor, the drop is the default when root: it happens
 // unless DROP_PRIVILEGES is explicitly set to a false value. The target identity
-// follows CONDOR_USER / CONDOR_IDS (via droppriv.ConfigFromHTCondor). The drop
+// follows CONDOR_USER / CONDOR_IDS (via ConfigFromHTCondor). The drop
 // uses seteuid/setegid (HTCondor's reversible set_priv model).
 //
 // A target user that cannot be resolved is fatal: continuing as root would
@@ -37,26 +36,27 @@ type dropResult struct {
 //
 // It must be called before the daemon opens any file it will own (the log file,
 // the session database, ...) so those files belong to the dropped-to user.
-func maybeDropPrivileges(cfg *config.Config) (dropResult, error) {
+// daemon.New calls it; a daemon that does not use that package calls it itself.
+func DropDaemonPrivileges(cfg *config.Config) (DaemonDrop, error) {
 	if os.Geteuid() != 0 {
-		return dropResult{}, nil
+		return DaemonDrop{}, nil
 	}
 
 	// Running as root. Drop by default; honor an explicit DROP_PRIVILEGES=false
 	// as an operator opt-out (e.g. a daemon that must retain root).
-	conf := droppriv.ConfigFromHTCondor(cfg)
-	if raw, ok := cfg.Get("DROP_PRIVILEGES"); ok && !conf.Enabled {
-		return dropResult{note: fmt.Sprintf("running as root with DROP_PRIVILEGES=%q; not dropping privileges", raw)}, nil
+	conf := ConfigFromHTCondor(cfg)
+	if raw, ok := cfg.Get(configKeyDropPriv); ok && !conf.Enabled {
+		return DaemonDrop{Note: fmt.Sprintf("running as root with DROP_PRIVILEGES=%q; not dropping privileges", raw)}, nil
 	}
 	conf.Enabled = true
 
-	mgr, err := droppriv.NewManager(conf)
+	mgr, err := NewManager(conf)
 	if err != nil {
-		return dropResult{}, fmt.Errorf("cannot resolve the user to drop privileges to (set CONDOR_USER/CONDOR_IDS or create the condor user; refusing to run as root): %w", err)
+		return DaemonDrop{}, fmt.Errorf("cannot resolve the user to drop privileges to (set CONDOR_USER/CONDOR_IDS or create the condor user; refusing to run as root): %w", err)
 	}
 	if err := mgr.Start(); err != nil {
-		return dropResult{}, fmt.Errorf("dropping privileges: %w", err)
+		return DaemonDrop{}, fmt.Errorf("dropping privileges: %w", err)
 	}
 	//nolint:gosec // G115: system uid/gid are small non-negative ints on Linux/macOS
-	return dropResult{dropped: true, uid: uint32(os.Geteuid()), gid: uint32(os.Getegid())}, nil
+	return DaemonDrop{Dropped: true, UID: uint32(os.Geteuid()), GID: uint32(os.Getegid())}, nil
 }

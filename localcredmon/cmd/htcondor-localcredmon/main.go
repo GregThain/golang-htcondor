@@ -31,12 +31,21 @@
 //
 // The daemon:
 // 1. Loads HTCondor configuration
-// 2. Connects to condor_master via CONDOR_INHERIT
-// 3. Starts keepalive heartbeats
-// 4. Signals readiness
-// 5. Monitors credential directory for .top files
-// 6. Generates SciTokens and writes .use files
-// 7. Handles SIGHUP for immediate rescans
+// 2. Drops from root to the condor user
+// 3. Connects to condor_master via CONDOR_INHERIT
+// 4. Starts keepalive heartbeats
+// 5. Signals readiness
+// 6. Monitors credential directory for .top files
+// 7. Generates SciTokens and writes .use files
+// 8. Handles SIGHUP for immediate rescans
+//
+// Privileges: started as root, the daemon switches to the condor user
+// (CONDOR_IDS / CONDOR_USER) unless DROP_PRIVILEGES is false. The key and
+// configuration files are still read as root, so they can stay readable by
+// root alone. The .use files it writes are owned by condor, and condor_shadow
+// accepts those only when TRUST_CREDENTIAL_DIRECTORY is true, as
+// "use feature: OAUTH" sets it, so the daemon refuses to start otherwise.
+// Where dropping is not supported (macOS), it warns and stays root.
 package main
 
 import (
@@ -49,6 +58,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"os"
 	"os/signal"
@@ -58,6 +68,7 @@ import (
 
 	jwt "github.com/golang-jwt/jwt/v5"
 	"github.com/htcondor/golang-htcondor/config"
+	"github.com/htcondor/golang-htcondor/droppriv"
 	"github.com/htcondor/golang-htcondor/localcredmon"
 )
 
@@ -212,7 +223,7 @@ func main() {
 	}
 }
 
-func run() error {
+func run() (err error) {
 	flag.Parse()
 
 	// Determine daemon name for config loading (respects -n or -name)
@@ -236,12 +247,20 @@ func run() error {
 		return fmt.Errorf("failed to load configuration: %w", err)
 	}
 
+	// condor_master starts its daemons as root and expects each to drop. Do it
+	// before opening the log, so the condor user owns it.
+	drop, err := droppriv.DropDaemonPrivileges(htcConfig)
+	if errors.Is(err, droppriv.ErrUnsupported) {
+		drop.Note = "running as root: this platform does not support dropping privileges"
+	} else if err != nil {
+		return err
+	}
+
 	// Set up logger - write to configured log file if under condor_master, otherwise stdout
 	var logWriter io.Writer = os.Stdout
 	var logFile *os.File
 	if logPath, ok := htcConfig.Get(cfg.daemonName + "_LOG"); ok {
-		//nolint:gosec // Log file path from HTCondor config is trusted
-		f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+		f, err := openLog(logPath, drop)
 		if err != nil {
 			return fmt.Errorf("failed to open log file %s: %w", logPath, err)
 		}
@@ -254,8 +273,35 @@ func run() error {
 		}()
 	}
 	logger := log.New(logWriter, "[localcredmon] ", log.LstdFlags)
+	// Under condor_master stderr goes nowhere, so the log has to say why the
+	// daemon stopped.
+	defer func() {
+		if err != nil && logFile != nil {
+			logger.Printf("Fatal error: %v", err)
+		}
+	}()
+
+	if drop.Note != "" {
+		logger.Printf("WARNING: %s", drop.Note)
+	}
+	if drop.Dropped {
+		logger.Printf("Dropped privileges to uid %d, gid %d", drop.UID, drop.GID)
+		// condor_shadow otherwise insists that root own each .use file,
+		// and refuses the token to the job. Going on would replace tokens
+		// that work with ones that do not.
+		if !htcConfig.GetBool("TRUST_CREDENTIAL_DIRECTORY", false) {
+			return errors.New("TRUST_CREDENTIAL_DIRECTORY is not true, so condor_shadow would refuse " +
+				"the tokens this daemon writes as the condor user; set TRUST_CREDENTIAL_DIRECTORY = True")
+		}
+	}
 
 	logger.Printf("Using credential directory: %s", cfg.credDirPath)
+	// Before reporting ready: a directory the condor user cannot read would
+	// otherwise look like one with no requests in it. One that does not exist
+	// yet is not an error.
+	if _, err := os.ReadDir(cfg.credDirPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("cannot read the credential directory as uid %d: %w", os.Geteuid(), err)
+	}
 
 	//nolint:gosec // User-provided key file path is intentional
 	privateKey, algorithm, err := loadPrivateKey(cfg.keyFilePath)
@@ -330,10 +376,45 @@ func run() error {
 	return nil
 }
 
+// openLog opens the daemon's log for appending. A log that a version of this
+// daemon which kept root left behind belongs to root, and the condor user
+// cannot append to it, so it is given to the condor user first.
+//
+// The condor user owns the log directory and could have put anything at path,
+// so only a plain file of root's with no other name is handed over.
+func openLog(path string, drop droppriv.DaemonDrop) (*os.File, error) {
+	//nolint:gosec // Log file path from HTCondor config is trusted
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if !drop.Dropped || !errors.Is(err, fs.ErrPermission) {
+		return f, err
+	}
+	old, rootErr := droppriv.OpenFileAsRoot(path,
+		os.O_WRONLY|os.O_APPEND|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if rootErr != nil {
+		return nil, err
+	}
+	info, statErr := old.Stat()
+	if statErr != nil {
+		_ = old.Close()
+		return nil, statErr
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !info.Mode().IsRegular() || st.Uid != 0 || st.Nlink != 1 {
+		_ = old.Close()
+		return nil, err
+	}
+	if err := droppriv.RunAsRoot(func() error { return old.Chown(int(drop.UID), int(drop.GID)) }); err != nil {
+		_ = old.Close()
+		return nil, fmt.Errorf("giving the log to uid %d: %w", drop.UID, err)
+	}
+	return old, nil
+}
+
 // loadPrivateKey loads a private key from PEM file and returns the key and algorithm
 func loadPrivateKey(path string) (interface{}, jwt.SigningMethod, error) {
-	//nolint:gosec // User-provided key file path is intentional
-	data, err := os.ReadFile(path)
+	// As root: the key is a credential, and need not be readable by the
+	// condor user this daemon has dropped to.
+	data, err := droppriv.ReadFileAsRoot(path)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to read key file: %w", err)
 	}

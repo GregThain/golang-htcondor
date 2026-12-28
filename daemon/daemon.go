@@ -30,6 +30,7 @@ import (
 	htcondor "github.com/htcondor/golang-htcondor"
 	"github.com/htcondor/golang-htcondor/audit"
 	"github.com/htcondor/golang-htcondor/config"
+	"github.com/htcondor/golang-htcondor/droppriv"
 	"github.com/htcondor/golang-htcondor/logging"
 	"github.com/htcondor/golang-htcondor/sessioncache"
 	"github.com/htcondor/golang-htcondor/version"
@@ -135,7 +136,7 @@ func New(opts Options) (*Daemon, error) {
 	// Drop privileges (if running as root and DROP_PRIVILEGES is enabled) before
 	// building the logger or opening any other owned resource, so they belong to
 	// the dropped-to user. The outcome is logged once the logger exists.
-	drop, err := maybeDropPrivileges(cfg)
+	drop, err := droppriv.DropDaemonPrivileges(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("daemon: %w", err)
 	}
@@ -157,10 +158,10 @@ func New(opts Options) (*Daemon, error) {
 		captureStdoutStderr(logger)
 	}
 	switch {
-	case drop.dropped:
-		logger.Info(logging.DestinationGeneral, "dropped privileges", "euid", drop.uid, "egid", drop.gid)
-	case drop.note != "":
-		logger.Warn(logging.DestinationGeneral, drop.note)
+	case drop.Dropped:
+		logger.Info(logging.DestinationGeneral, "dropped privileges", "euid", drop.UID, "egid", drop.GID)
+	case drop.Note != "":
+		logger.Warn(logging.DestinationGeneral, drop.Note)
 	}
 
 	grace := opts.ShutdownGrace

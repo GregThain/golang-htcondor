@@ -215,6 +215,14 @@ func (m *Manager) ChownAsRoot(path string, uid, gid int) error {
 	})
 }
 
+// RunAsRoot runs fn with the calling thread's effective identity raised to root, for work
+// the *AsRoot helpers do not cover. fn must do that work on its own goroutine. A process
+// that cannot elevate runs fn as itself.
+// WARNING: This bypasses all user validation. Use only when root access is required.
+func RunAsRoot(fn func() error) error {
+	return withRoot(fn)
+}
+
 // RunAsCondor runs fn with the effective identity of the condor service account -- the
 // account a daemon drops to -- restoring the prior thread credentials afterward. It is the
 // condor-identity analogue of the *AsRoot helpers: an enabled manager switches per-thread

@@ -18,7 +18,9 @@ import (
 	"crypto/ecdsa"
 	"crypto/rsa"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"os/signal"
@@ -31,6 +33,7 @@ import (
 	jwt "github.com/golang-jwt/jwt/v5"
 	htcondor "github.com/htcondor/golang-htcondor"
 	"github.com/htcondor/golang-htcondor/config"
+	"github.com/htcondor/golang-htcondor/droppriv"
 )
 
 // Config holds the configuration for the local credmon
@@ -148,6 +151,11 @@ func New(cfg Config) (*LocalCredmon, error) {
 		if err != nil {
 			cfg.Logger.Printf("Warning: Failed to initialize Master from env: %v (running standalone?)", err)
 			// Continue without master - allows standalone operation
+		} else {
+			// The configuration already in hand, rather than one the
+			// Master would load for itself after privileges are dropped,
+			// when files only root can read are out of reach.
+			master = master.WithConfig(htcConfig)
 		}
 	}
 
@@ -198,10 +206,9 @@ func (lc *LocalCredmon) StartKeepAlive(ctx context.Context) (stop func(), errs <
 // ScanOnce scans for .top files and processes them once
 func (lc *LocalCredmon) ScanOnce(ctx context.Context) error {
 	for _, provider := range lc.config.Providers {
-		pattern := filepath.Join(lc.config.CredDir, "*", provider+".top")
-		matches, err := filepath.Glob(pattern)
+		matches, err := lc.findRequests(provider)
 		if err != nil {
-			return fmt.Errorf("failed to glob pattern %s: %w", pattern, err)
+			return err
 		}
 
 		lc.config.Logger.Printf("Found %d %s tokens to process", len(matches), provider)
@@ -217,6 +224,32 @@ func (lc *LocalCredmon) ScanOnce(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// findRequests returns the <cred_dir>/<user>/<provider>.top files. Unlike
+// filepath.Glob it reports what it is not permitted to look at, which would
+// otherwise pass for a user, or a whole directory, with no requests.
+func (lc *LocalCredmon) findRequests(provider string) ([]string, error) {
+	entries, err := os.ReadDir(lc.config.CredDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to read credential directory: %w", err)
+	}
+	var found []string
+	for _, entry := range entries {
+		topFile := filepath.Join(lc.config.CredDir, entry.Name(), provider+".top")
+		switch _, err := os.Lstat(topFile); {
+		case err == nil:
+			found = append(found, topFile)
+		case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
+			// No request, or a plain file beside the user directories.
+		default:
+			lc.config.Logger.Printf("Cannot look for %s: %v", topFile, err)
+		}
+	}
+	return found, nil
 }
 
 // Watch continuously monitors for .top files and processes them
@@ -324,10 +357,15 @@ func (lc *LocalCredmon) reloadConfig() error {
 	lc.lastConfigReload = time.Now()
 	lc.configMu.Unlock()
 
-	// Reload HTCondor config with same options as initial load
-	newConfig, err := config.NewWithOptions(config.ConfigOptions{
-		Subsystem: "CREDMON",
-		LocalName: lc.config.DaemonName,
+	// Reload HTCondor config with same options as initial load, and as root
+	// like it: files only root can read were readable then.
+	var newConfig *config.Config
+	err := droppriv.RunAsRoot(func() (err error) {
+		newConfig, err = config.NewWithOptions(config.ConfigOptions{
+			Subsystem: "CREDMON",
+			LocalName: lc.config.DaemonName,
+		})
+		return err
 	})
 	if err != nil {
 		return fmt.Errorf("failed to reload config: %w", err)
