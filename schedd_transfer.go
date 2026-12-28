@@ -364,19 +364,36 @@ type tarEntryWriter struct{ tw *tar.Writer }
 func (w tarEntryWriter) Write(p []byte) (int, error) { return w.tw.Write(p) }
 func (w tarEntryWriter) Close() error                { return nil }
 
+// downloadEntryName turns a file or directory name the transfer peer sent into
+// one that stays inside the sandbox, or reports that it cannot. An absolute
+// name loses its leading "/", as tar(1) does; one that climbs out, or has a
+// NUL, is refused.
+//
+// It is looser than validateSpoolEntryName about canonical form: a peer that
+// sends "./x" means "x", and refusing it would drop the file.
+func downloadEntryName(name string) (string, bool) {
+	cleaned := strings.TrimPrefix(path.Clean(name), "/")
+	if cleaned == "" || cleaned == ".." || strings.HasPrefix(cleaned, "../") ||
+		strings.ContainsRune(cleaned, 0) {
+		return "", false
+	}
+	return cleaned, true
+}
+
 func (t *tarSink) File(name string, mode int64, size int64) (io.WriteCloser, error) {
 	if t.filter != nil && !t.filter[name] {
 		log.Printf("Skipped file %s (not in TransferOutputFiles)", name)
 		return nil, nil
 	}
-	cleanPath := path.Clean(name)
-	if strings.HasPrefix(cleanPath, "..") || strings.Contains(cleanPath, "/../") {
-		log.Printf("Ignoring file with path traversal: %s", name)
+	outputPath, ok := downloadEntryName(name)
+	if !ok {
+		log.Printf("Ignoring file with unsafe name: %q", name)
 		return nil, nil
 	}
-	outputPath := cleanPath
 	if t.remaps != nil {
-		if remappedPath, remap, found := applyOutputRemap(name, t.remaps); found {
+		// The cleaned name, because a directory remap appends the rest of
+		// it to the remap's target, which a ".." must not climb out of.
+		if remappedPath, remap, found := applyOutputRemap(path.Clean(name), t.remaps); found {
 			if remap.IsURL {
 				log.Printf("Skipping file %s (remapped to URL: %s)", name, remap.Destination)
 				return nil, nil
@@ -386,7 +403,9 @@ func (t *tarSink) File(name string, mode int64, size int64) (io.WriteCloser, err
 		}
 	}
 	tarPath := path.Join(t.dirPrefix, outputPath)
-	header := &tar.Header{Name: tarPath, Size: size, Mode: mode, ModTime: time.Now()}
+	// Permission bits only: a setuid, setgid or sticky bit from the peer has
+	// no business in an archive somebody will extract.
+	header := &tar.Header{Name: tarPath, Size: size, Mode: mode & 0o777, ModTime: time.Now()}
 	if err := t.tw.WriteHeader(header); err != nil {
 		return nil, fmt.Errorf("failed to write tar header for %s: %w", tarPath, err)
 	}
@@ -394,9 +413,9 @@ func (t *tarSink) File(name string, mode int64, size int64) (io.WriteCloser, err
 }
 
 func (t *tarSink) Mkdir(name string) error {
-	cleanPath := path.Clean(name)
-	if strings.HasPrefix(cleanPath, "..") || strings.Contains(cleanPath, "/../") {
-		log.Printf("Ignoring directory with path traversal: %s", name)
+	cleanPath, ok := downloadEntryName(name)
+	if !ok {
+		log.Printf("Ignoring directory with unsafe name: %q", name)
 		return nil
 	}
 	tarPath := path.Join(t.dirPrefix, cleanPath)
@@ -1627,11 +1646,13 @@ func isURL(path string) bool {
 }
 
 // buildRemapLookup converts a slice of OutputRemaps to a map for fast lookup.
+// Sources are keyed in canonical form ("./out" and "out/" as "out"), the form
+// names are looked up in.
 // The map key is the source filename, value is the OutputRemap.
 func buildRemapLookup(remaps []OutputRemap) map[string]OutputRemap {
 	lookup := make(map[string]OutputRemap)
 	for _, r := range remaps {
-		lookup[r.Source] = r
+		lookup[path.Clean(r.Source)] = r
 	}
 	return lookup
 }
