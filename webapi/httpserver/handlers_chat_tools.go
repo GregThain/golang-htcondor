@@ -1465,12 +1465,16 @@ func andScope(clause, constraint string) (string, error) {
 // expression. It errors on anything that does not parse as a single complete
 // expression — which is exactly how an owner-scope-bypass attempt (unbalanced
 // parentheses to escape an enclosing `&&`) is rejected.
+//
+// The form is Unparse's, not String's: String prints 1024.0 as 1024, and an
+// integer divides differently. Unparse keeps the source's own parentheses and
+// adds none, so the caller must put the result in parentheses.
 func classadBalanced(constraint string) (string, error) {
 	expr, err := classad.ParseExpr(constraint)
 	if err != nil {
 		return "", err
 	}
-	return expr.String(), nil
+	return expr.Unparse(), nil
 }
 
 // classadStringLit quotes a value as a ClassAd string literal,

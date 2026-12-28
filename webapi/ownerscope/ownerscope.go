@@ -42,12 +42,16 @@ func Constrain(attr, value, constraint string) (string, error) {
 // re-serialized form, safe to splice as one operand of a larger
 // expression. It errors on anything that does not parse as one complete
 // expression.
+//
+// The form is Unparse's, not String's: String prints 1024.0 as 1024, and an
+// integer divides differently. Unparse keeps the source's own parentheses and
+// adds none, so the caller must put the result in parentheses.
 func Balanced(constraint string) (string, error) {
 	expr, err := classad.ParseExpr(constraint)
 	if err != nil {
 		return "", err
 	}
-	return expr.String(), nil
+	return expr.Unparse(), nil
 }
 
 // StringLit quotes s as a ClassAd string literal.

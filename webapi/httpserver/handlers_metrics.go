@@ -328,7 +328,9 @@ func metricsGPUUsageAttr(attr string) bool {
 }
 
 // metricsConstraint ANDs the optional time window onto the caller's
-// constraint (before owner-scoping re-serializes the whole thing).
+// constraint (before owner-scoping re-serializes the whole thing). The
+// constraint is re-serialized on its own first, so unbalanced parentheses
+// in it cannot cancel the window.
 func metricsConstraint(constraint, timeAttr, since, until string) (string, error) {
 	constraint = strings.TrimSpace(constraint)
 	if constraint == "" {
@@ -337,6 +339,11 @@ func metricsConstraint(constraint, timeAttr, since, until string) (string, error
 	window, err := metricsWindow(timeAttr, since, until)
 	if err != nil {
 		return "", err
+	}
+	if len(window) > 0 {
+		if constraint, err = classadBalanced(constraint); err != nil {
+			return "", fmt.Errorf("invalid constraint: %w", err)
+		}
 	}
 	for _, clause := range window {
 		constraint = fmt.Sprintf("(%s) && (%s)", constraint, clause)

@@ -870,11 +870,11 @@ func applyFixture(t *testing.T) (*twoOwnerFixture, *[]editCall) {
 	var calls []editCall
 	f.s.utilizationEditHook = func(_ context.Context, constraint string, attrs map[string]string) (int, error) {
 		calls = append(calls, editCall{constraint, attrs})
-		start := strings.Index(constraint, "member(ProcId, {")
+		start := strings.Index(constraint, "member(ProcId,{")
 		if start < 0 {
 			return 0, nil
 		}
-		list, _, _ := strings.Cut(constraint[start+len("member(ProcId, {"):], "}")
+		list, _, _ := strings.Cut(constraint[start+len("member(ProcId,{"):], "}")
 		return len(strings.Split(list, ",")), nil
 	}
 	return f, &calls
@@ -961,7 +961,7 @@ func TestUtilizationApply(t *testing.T) {
 	var procs []string
 	for c, attrs := range edited {
 		switch {
-		case strings.Contains(c, "ClusterId == 900") && strings.Contains(c, "{0, 1}"):
+		case strings.Contains(c, "ClusterId == 900") && strings.Contains(c, "{ 0,1 }"):
 			if attrs["RequestMemory"] != "1024" || attrs["RequestDisk"] != "262144" {
 				t.Errorf("900: %v", attrs)
 			}

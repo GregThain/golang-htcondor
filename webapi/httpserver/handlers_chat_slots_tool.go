@@ -94,7 +94,13 @@ func (s *Handler) toolQuerySlots() chat.Tool {
 				if constraint == "" {
 					constraint = `SlotType =!= "Dynamic"`
 				} else {
-					constraint = fmt.Sprintf(`(%s) && (SlotType =!= "Dynamic")`, constraint)
+					// Re-serialized so unbalanced parentheses
+					// cannot cancel the SlotType clause.
+					balanced, err := classadBalanced(constraint)
+					if err != nil {
+						return "", fmt.Errorf("invalid constraint: %w", err)
+					}
+					constraint = fmt.Sprintf(`(%s) && (SlotType =!= "Dynamic")`, balanced)
 				}
 			}
 

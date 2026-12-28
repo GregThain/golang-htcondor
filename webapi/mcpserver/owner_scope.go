@@ -161,16 +161,20 @@ func (s *Server) scopeToOwner(ctx context.Context, llmConstraint string, tier pr
 }
 
 // classadBalanced parses an untrusted ClassAd boolean expression and returns its
-// re-serialized (fully parenthesized, balanced) form, so it can be safely spliced
+// re-serialized (balanced) form, so it can be safely spliced
 // as one operand of a larger expression. It errors on anything that does not
 // parse as a single complete expression -- which is exactly how an owner-scope
 // bypass attempt (unbalanced parens to escape an enclosing &&) is rejected.
+//
+// The form is Unparse's, not String's: String prints 1024.0 as 1024, and an
+// integer divides differently. Unparse keeps the source's own parentheses and
+// adds none, so the caller must put the result in parentheses.
 func classadBalanced(constraint string) (string, error) {
 	expr, err := classad.ParseExpr(constraint)
 	if err != nil {
 		return "", err
 	}
-	return expr.String(), nil
+	return expr.Unparse(), nil
 }
 
 // selfScopedQueryOptions returns the query options that confine a schedd

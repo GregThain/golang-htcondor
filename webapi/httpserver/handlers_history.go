@@ -158,13 +158,21 @@ func (s *Handler) handleHistoryQuery(w http.ResponseWriter, r *http.Request, bas
 			}
 		}
 		cursorPredicate := historyCursorPredicate(beforeCluster, beforeProc)
-		// AND the cursor with the user-supplied constraint. Wrap
-		// both in parens so operator precedence in the user's
-		// expression doesn't accidentally break the cursor predicate.
+		// AND the cursor with the user-supplied constraint. The parens
+		// keep operator precedence in the user's expression from
+		// breaking the cursor predicate, but only if that expression
+		// is balanced: "true) || (true" would close them early and
+		// cancel the cursor. Re-serializing it guarantees that, and
+		// refuses what does not parse on its own.
 		if constraint == "true" {
 			constraint = cursorPredicate
 		} else {
-			constraint = fmt.Sprintf("(%s) && %s", constraint, cursorPredicate)
+			balanced, err := classadBalanced(constraint)
+			if err != nil {
+				s.writeError(w, http.StatusBadRequest, fmt.Sprintf("Invalid constraint: %v", err))
+				return
+			}
+			constraint = fmt.Sprintf("(%s) && %s", balanced, cursorPredicate)
 		}
 	}
 
